@@ -18,7 +18,7 @@
           {
             "type": "command",
             "timeout": 180,
-            "command": "EZC_EVERY=3 EZC_MAX=60 EZC_BEAT=40 EZC_BEATS=60 EZC_REPO=ez-technologies/logx EZC_ISSUE=8 python3 -I \"$CLAUDE_PROJECT_DIR/.claude/checkpoint-hook.py\""
+            "command": "EZC_EVERY=3 EZC_MAX=200 EZC_BEAT=40 EZC_BEATS=60 EZC_REPO=ez-technologies/logx EZC_ISSUE=8 python3 -I \"$CLAUDE_PROJECT_DIR/.claude/checkpoint-hook.py\""
           }
         ]
       },
@@ -49,7 +49,7 @@
           {
             "type": "command",
             "timeout": 60,
-            "command": "EZC_EVERY=3 EZC_MAX=60 EZC_BEAT=40 EZC_BEATS=60 EZC_REPO=ez-technologies/logx EZC_ISSUE=8 python3 -I \"$CLAUDE_PROJECT_DIR/.claude/checkpoint-hook.py\""
+            "command": "EZC_EVERY=3 EZC_MAX=200 EZC_BEAT=40 EZC_BEATS=60 EZC_REPO=ez-technologies/logx EZC_ISSUE=8 python3 -I \"$CLAUDE_PROJECT_DIR/.claude/checkpoint-hook.py\""
           }
         ]
       }
@@ -60,7 +60,7 @@
           {
             "type": "command",
             "timeout": 60,
-            "command": "EZC_EVERY=3 EZC_MAX=60 EZC_BEAT=40 EZC_BEATS=60 EZC_REPO=ez-technologies/logx EZC_ISSUE=8 python3 -I \"$CLAUDE_PROJECT_DIR/.claude/checkpoint-hook.py\""
+            "command": "EZC_EVERY=3 EZC_MAX=200 EZC_BEAT=40 EZC_BEATS=60 EZC_REPO=ez-technologies/logx EZC_ISSUE=8 python3 -I \"$CLAUDE_PROJECT_DIR/.claude/checkpoint-hook.py\""
           }
         ]
       }
@@ -72,7 +72,7 @@
           {
             "type": "command",
             "timeout": 180,
-            "command": "EZC_EVERY=3 EZC_MAX=60 EZC_BEAT=40 EZC_BEATS=60 EZC_REPO=ez-technologies/logx EZC_ISSUE=8 python3 -I \"$CLAUDE_PROJECT_DIR/.claude/checkpoint-hook.py\""
+            "command": "EZC_EVERY=3 EZC_MAX=200 EZC_BEAT=40 EZC_BEATS=60 EZC_REPO=ez-technologies/logx EZC_ISSUE=8 python3 -I \"$CLAUDE_PROJECT_DIR/.claude/checkpoint-hook.py\""
           }
         ]
       }
@@ -83,7 +83,7 @@
           {
             "type": "command",
             "timeout": 180,
-            "command": "EZC_EVERY=3 EZC_MAX=60 EZC_BEAT=40 EZC_BEATS=60 EZC_REPO=ez-technologies/logx EZC_ISSUE=8 python3 -I \"$CLAUDE_PROJECT_DIR/.claude/checkpoint-hook.py\""
+            "command": "EZC_EVERY=3 EZC_MAX=200 EZC_BEAT=40 EZC_BEATS=60 EZC_REPO=ez-technologies/logx EZC_ISSUE=8 python3 -I \"$CLAUDE_PROJECT_DIR/.claude/checkpoint-hook.py\""
           }
         ]
       }
