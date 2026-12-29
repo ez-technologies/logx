@@ -148,6 +148,25 @@ logx.From(ctx).Info("payment captured", "amount_cents", 1299)
 Outside a request, `From` returns the process logger. `logx.RequestID(c)` returns the
 id of the current request.
 
+### Configure the middleware
+
+`Middleware()` uses the defaults. `MiddlewareWith` takes options, all of them optional:
+
+```go
+r.Use(logx.MiddlewareWith(logx.MiddlewareOptions{
+	Quiet:       []string{"/readyz", "/assets/*path"},
+	SlowRequest: 2 * time.Second,
+	Traceparent: true,
+}))
+```
+
+| Field         | Default          | Meaning |
+| ------------- | ---------------- | ------- |
+| `Quiet`       | none             | Route patterns whose requests with a status below 400 are not logged. They still count in the metrics. `/healthz` is always quiet. |
+| `SlowRequest` | `0` (off)        | A request that takes at least this long gets `"slow": true`, and its line is `WARN` instead of `INFO`. It is logged even on a quiet route. |
+| `Traceparent` | `false`          | Read the [W3C Trace Context](https://www.w3.org/TR/trace-context/) `traceparent` header and add `trace_id` and `parent_span_id` to every line of the request. An invalid header is ignored. |
+| `Metrics`     | `DefaultMetrics` | Where the route metrics go. See [Keep separate metrics](#keep-separate-metrics). |
+
 ### Log slow SQL with GORM
 
 Use `logx.Gorm` as GORM's logger. It logs only two things:
@@ -194,8 +213,11 @@ For every route pattern and method it serves:
 | `request_db_seconds_total` | counter   | Time spent in database statements  |
 | `request_db_queries_total` | counter   | Number of database statements      |
 
-Labels are `method` and `route` (the pattern, such as `/orders/:id`, not the path).
-Requests that match no route are not counted. Metrics live in memory and reset when the
+It also serves one gauge without labels, `requests_in_flight`: the number of requests
+currently inside the middleware. A scrape that itself goes through the middleware is included.
+
+The labels of the route metrics are `method` and `route` (the pattern, such as `/orders/:id`, not the path).
+Requests that match no route are not counted in them. Metrics live in memory and reset when the
 process restarts.
 
 Prometheus can scrape it like this:
@@ -215,6 +237,17 @@ To add your own lines to the same endpoint, append a writer to `logx.MetricSourc
 logx.MetricSources = append(logx.MetricSources, func(w io.Writer) {
 	fmt.Fprintf(w, "shop_open_carts %d\n", openCarts())
 })
+```
+
+### Keep separate metrics
+
+Give a middleware its own `Metrics`, and serve it with `Handler`. The token rules are the
+same as for `MetricsHandler`, but only that `Metrics` is served, without `MetricSources`.
+
+```go
+admin := logx.NewMetrics("admin_")
+adminRouter.Use(logx.MiddlewareWith(logx.MiddlewareOptions{Metrics: admin}))
+adminRouter.GET("/metrics", admin.Handler(os.Getenv("METRICS_TOKEN")))
 ```
 
 ### Use a metric prefix
@@ -257,9 +290,13 @@ All fields are optional.
 | `user_agent`  | First 120 characters of the user agent. Only when there is one. |
 | `error`       | For status 400 and above: the `error` field of a JSON error answer (first 300 characters). |
 | `sql`         | Only with `LOG_SQL=1`: the statements, with placeholders. |
+| `slow`        | `true` when the request took at least `SlowRequest`. Absent otherwise. |
+| `trace_id`, `parent_span_id` | Only with `Traceparent` on and a valid `traceparent` header. |
 
 The level follows the status: `INFO` below 400, `WARN` for 4xx, `ERROR` for 5xx.
+A slow request (see `SlowRequest`) is at least `WARN`.
 A successful request to `/healthz` is not logged, so health probes do not flood the log.
+Add more such routes with `Quiet`.
 
 A caller-supplied `X-Request-ID` is kept only when it is 1 to 64 characters of letters,
 digits, `-` and `_`. Anything else is replaced with a new random id, so a caller cannot
