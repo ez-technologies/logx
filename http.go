@@ -97,12 +97,42 @@ func errorText(raw []byte) string {
 	return ""
 }
 
-// Middleware gives every request an id (kept if the caller sent a sane one), puts a
+// MiddlewareOptions tunes MiddlewareWith. The zero value is what Middleware gives.
+type MiddlewareOptions struct {
+	// Quiet lists route patterns (as in c.FullPath()) whose successful requests are not logged.
+	Quiet []string
+	// SlowRequest marks requests that take at least this long. Zero turns it off.
+	SlowRequest time.Duration
+	// Traceparent turns on reading the W3C Trace Context "traceparent" request header.
+	Traceparent bool
+	// Metrics receives the route metrics. Nil means DefaultMetrics.
+	Metrics *Metrics
+}
+
+// healthRoute is quiet on success whatever the options say.
+const healthRoute = "/healthz"
+
+// Middleware is MiddlewareWith(MiddlewareOptions{}).
+func Middleware() gin.HandlerFunc { return MiddlewareWith(MiddlewareOptions{}) }
+
+// MiddlewareWith gives every request an id (kept if the caller sent a sane one), puts a
 // logger carrying it on the request's context, logs one line when the request ends,
 // and turns a panic into a logged 500 with the stack instead of a dropped connection.
-func Middleware() gin.HandlerFunc {
+// opts adjusts what is logged and where the metrics go; see MiddlewareOptions.
+func MiddlewareWith(opts MiddlewareOptions) gin.HandlerFunc {
+	metrics := opts.Metrics
+	if metrics == nil {
+		metrics = DefaultMetrics
+	}
+	quiet := map[string]bool{healthRoute: true}
+	for _, route := range opts.Quiet {
+		quiet[route] = true
+	}
 	return func(c *gin.Context) {
 		start := time.Now()
+		metrics.inFlight.Add(1)
+		defer metrics.inFlight.Add(-1)
+
 		id := c.GetHeader(RequestIDHeader)
 		if !validID(id) {
 			id = newID()
@@ -110,6 +140,11 @@ func Middleware() gin.HandlerFunc {
 		c.Set(keyID, id)
 		c.Header(RequestIDHeader, id)
 		logger := slog.Default().With("request_id", id)
+		if opts.Traceparent {
+			if traceID, parentID, ok := traceContext(c.Request.Header); ok {
+				logger = logger.With("trace_id", traceID, "parent_span_id", parentID)
+			}
+		}
 		ctx, timing := withTiming(Into(c.Request.Context(), logger))
 		c.Request = c.Request.WithContext(ctx)
 
@@ -125,17 +160,19 @@ func Middleware() gin.HandlerFunc {
 				}
 				rec.status = http.StatusInternalServerError
 			}
+			elapsed := time.Since(start)
 			status := rec.status
 			if status == 0 {
 				status = http.StatusOK
 			}
+			route := c.FullPath()
 			attrs := []any{
 				"method", c.Request.Method,
 				// The route pattern groups requests; the path says which record.
-				"route", c.FullPath(),
+				"route", route,
 				"path", c.Request.URL.Path,
 				"status", status,
-				"duration_ms", time.Since(start).Milliseconds(),
+				"duration_ms", elapsed.Milliseconds(),
 				"db_ms", timing.nanos.Load() / int64(time.Millisecond),
 				"db_queries", timing.queries.Load(),
 				"bytes", rec.bytes,
@@ -165,9 +202,14 @@ func Middleware() gin.HandlerFunc {
 					attrs = append(attrs, "error", msg)
 				}
 			}
-			if c.FullPath() != "" {
-				DefaultMetrics.Observe(c.Request.Method, c.FullPath(), status, time.Since(start),
+			if route != "" {
+				metrics.Observe(c.Request.Method, route, status, elapsed,
 					time.Duration(timing.nanos.Load()), timing.queries.Load())
+			}
+			slow := opts.SlowRequest > 0 && elapsed >= opts.SlowRequest
+			// A quiet route writes no line when it succeeds. A slow request is always logged.
+			if status < 400 && route != "" && quiet[route] && !slow {
+				return
 			}
 			level := slog.LevelInfo
 			switch {
@@ -176,9 +218,11 @@ func Middleware() gin.HandlerFunc {
 			case status >= 400:
 				level = slog.LevelWarn
 			}
-			// A successful health probe is not logged.
-			if c.FullPath() == "/healthz" && status < 400 {
-				return
+			if slow {
+				attrs = append(attrs, "slow", true)
+				if level == slog.LevelInfo {
+					level = slog.LevelWarn
+				}
 			}
 			From(c.Request.Context()).Log(c.Request.Context(), level, "request", attrs...)
 		}()
