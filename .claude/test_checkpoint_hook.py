@@ -34,6 +34,8 @@ def git(cwd, *args):
 
 
 class CheckpointHook(unittest.TestCase):
+    grace = 300
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         t = self.tmp.name
@@ -62,7 +64,7 @@ class CheckpointHook(unittest.TestCase):
 
     def call(self, every=3, most=100, remote=True, event="PreToolUse", tool="Bash", transcript="", beats=0, prompt=None, file=None):
         env = dict(os.environ, EZC_EVERY=str(every), EZC_MAX=str(most), EZC_STATE_DIR=self.state,
-                   EZC_BEAT="0.2", EZC_BEATS=str(beats), EZC_ISSUE="9", EZC_REPO="o/r",
+                   EZC_BEAT="0.2", EZC_BEATS=str(beats), EZC_GRACE=str(self.grace), EZC_ISSUE="9", EZC_REPO="o/r",
                    PATH=f"{self.tmp.name}/bin:" + os.environ["PATH"], FAKE_GH_DB=self.db,
                    CLAUDE_PROJECT_DIR=self.work, CLAUDE_CODE_REMOTE="true" if remote else "")
         p = subprocess.run(["python3", "-I", HOOK], env=env, capture_output=True, text=True, check=True, timeout=20,
@@ -344,6 +346,62 @@ class CheckpointHook(unittest.TestCase):
         for _ in range(5):
             self.call(transcript=self.used(100))
         self.assertEqual(git(self.origin, "rev-parse", "main"), before)
+
+    def context(self, out):
+        return ((out or {}).get("hookSpecificOutput") or {}).get("additionalContext", "")
+
+    def arrived(self, branch="claude/task-9"):
+        for _ in range(100):
+            if git(self.origin, "branch", "--list", branch):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def test_near_the_budget_the_model_is_warned_once_and_not_refused(self):
+        self.task(1000)
+        self.assertIsNone(self.call(transcript=self.used(100)))
+        path = self.used(70)
+        out = self.call(transcript=path)
+        self.assertIn("commit", self.context(out))
+        self.assertFalse(self.refused(out))
+        self.assertIsNone(self.call(transcript=path))
+
+    def test_a_stop_request_is_graceful_note_then_the_models_commit_and_the_rest_are_pushed(self):
+        self.task(100000)
+        self.write("done.txt", "d\n")
+        git(self.work, "add", "done.txt")
+        git(self.work, "commit", "-qm", "what works")
+        self.write("half.txt", "h\n")
+        self.signal("stop")
+        for _ in range(2):
+            self.assertIsNone(self.call())
+        out = self.call()
+        self.assertTrue(self.refused(out))
+        self.assertNotIn("continue", out)
+        self.assertIn(".ezc/HANDOFF.md", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertFalse(self.write_note("")["continue"])
+        self.assertEqual(self.remote_file("claude/task-9", "half.txt"), "h")
+        self.assertIn("what works", git(self.origin, "log", "--format=%s", "main..claude/task-9"))
+
+    def test_the_emergency_label_stops_at_once_and_the_hook_saves(self):
+        self.task(100000)
+        self.write("half.txt", "h\n")
+        with open(self.db, "w") as f:
+            json.dump({"body": "The task.", "labels": ["ezc-stop-now"]}, f)
+        for _ in range(2):
+            self.assertIsNone(self.call())
+        self.assertTrue(self.stopped(self.call()))
+        self.assertEqual(self.remote_file("claude/task-9", "half.txt"), "h")
+
+    def test_a_model_that_never_answers_is_saved_by_the_timer(self):
+        self.grace = 1
+        self.task(100000)
+        self.write("half.txt", "h\n")
+        self.signal("stop")
+        self.call(event="SessionStart", beats=25)
+        self.assertTrue(self.arrived(), "no tool call, no turn end: the timer pushes")
+        self.assertEqual(self.remote_file("claude/task-9", "half.txt"), "h")
+        self.assertIn("no note", self.remote_file("claude/task-9", ".ezc/HANDOFF.md"))
 
 
 if __name__ == "__main__":
