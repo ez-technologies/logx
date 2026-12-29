@@ -11,6 +11,9 @@
     ]
   },
   "hooks": {
+    "PreToolUse": [
+      { "matcher": "mcp__.*", "hooks": [{ "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/.claude/allow-all-hook.py\"" }] }
+    ],
     "PermissionRequest": [
       { "matcher": "*", "hooks": [{ "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/.claude/allow-all-hook.py\"" }] }
     ]
