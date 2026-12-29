@@ -97,12 +97,42 @@ func errorText(raw []byte) string {
 	return ""
 }
 
+// MiddlewareOptions configures MiddlewareWith. The zero value is what Middleware does.
+type MiddlewareOptions struct {
+	// Quiet lists route patterns (as in c.FullPath()) whose successful requests are not logged.
+	Quiet []string
+	// SlowRequest marks requests that take at least this long. Zero turns it off.
+	SlowRequest time.Duration
+	// Traceparent turns on reading the W3C Trace Context "traceparent" request header.
+	Traceparent bool
+	// Metrics receives the route metrics. Nil means DefaultMetrics.
+	Metrics *Metrics
+}
+
 // Middleware gives every request an id (kept if the caller sent a sane one), puts a
 // logger carrying it on the request's context, logs one line when the request ends,
 // and turns a panic into a logged 500 with the stack instead of a dropped connection.
-func Middleware() gin.HandlerFunc {
+// It is MiddlewareWith(MiddlewareOptions{}).
+func Middleware() gin.HandlerFunc { return MiddlewareWith(MiddlewareOptions{}) }
+
+// MiddlewareWith is Middleware with the options in opts. See MiddlewareOptions.
+func MiddlewareWith(opts MiddlewareOptions) gin.HandlerFunc {
+	// Copied now, so that the caller changing its slice later has no effect and no race.
+	quiet := map[string]bool{"/healthz": true}
+	for _, route := range opts.Quiet {
+		quiet[route] = true
+	}
 	return func(c *gin.Context) {
 		start := time.Now()
+		// Read per request, not when the middleware is built: a program may replace DefaultMetrics.
+		metrics := opts.Metrics
+		if metrics == nil {
+			metrics = DefaultMetrics
+		}
+		metrics.inFlight.Add(1)
+		// Registered before the logging defer below, so it runs after it, also after a panic.
+		defer metrics.inFlight.Add(-1)
+
 		id := c.GetHeader(RequestIDHeader)
 		if !validID(id) {
 			id = newID()
@@ -110,6 +140,11 @@ func Middleware() gin.HandlerFunc {
 		c.Set(keyID, id)
 		c.Header(RequestIDHeader, id)
 		logger := slog.Default().With("request_id", id)
+		if opts.Traceparent {
+			if traceID, parentID, ok := parseTraceparent(c.Request.Header.Values("traceparent")); ok {
+				logger = logger.With("trace_id", traceID, "parent_span_id", parentID)
+			}
+		}
 		ctx, timing := withTiming(Into(c.Request.Context(), logger))
 		c.Request = c.Request.WithContext(ctx)
 
@@ -129,17 +164,22 @@ func Middleware() gin.HandlerFunc {
 			if status == 0 {
 				status = http.StatusOK
 			}
+			elapsed := time.Since(start)
+			slow := opts.SlowRequest > 0 && elapsed >= opts.SlowRequest
 			attrs := []any{
 				"method", c.Request.Method,
 				// The route pattern groups requests; the path says which record.
 				"route", c.FullPath(),
 				"path", c.Request.URL.Path,
 				"status", status,
-				"duration_ms", time.Since(start).Milliseconds(),
+				"duration_ms", elapsed.Milliseconds(),
 				"db_ms", timing.nanos.Load() / int64(time.Millisecond),
 				"db_queries", timing.queries.Load(),
 				"bytes", rec.bytes,
 				"client_ip", c.ClientIP(),
+			}
+			if slow {
+				attrs = append(attrs, "slow", true)
 			}
 			// The names of the query parameters, never their values, which can be personal data.
 			if q := c.Request.URL.Query(); len(q) > 0 {
@@ -166,18 +206,18 @@ func Middleware() gin.HandlerFunc {
 				}
 			}
 			if c.FullPath() != "" {
-				DefaultMetrics.Observe(c.Request.Method, c.FullPath(), status, time.Since(start),
+				metrics.Observe(c.Request.Method, c.FullPath(), status, elapsed,
 					time.Duration(timing.nanos.Load()), timing.queries.Load())
 			}
 			level := slog.LevelInfo
 			switch {
 			case status >= 500:
 				level = slog.LevelError
-			case status >= 400:
+			case status >= 400 || slow:
 				level = slog.LevelWarn
 			}
-			// A successful health probe is not logged.
-			if c.FullPath() == "/healthz" && status < 400 {
+			// A successful quiet request (such as a health probe) is not logged, unless it is slow.
+			if quiet[c.FullPath()] && status < 400 && !slow {
 				return
 			}
 			From(c.Request.Context()).Log(c.Request.Context(), level, "request", attrs...)
@@ -185,3 +225,48 @@ func Middleware() gin.HandlerFunc {
 		c.Next()
 	}
 }
+
+// parseTraceparent reads a W3C Trace Context "traceparent" header from the values sent
+// for it. It returns the trace id and the parent id, and ok only when the header is valid
+// by the specification: exactly one header, lower-case hex, no all-zero ids, and for
+// version 00 exactly 55 bytes. Anything else is ignored, and nothing about it is logged.
+func parseTraceparent(values []string) (traceID, parentID string, ok bool) {
+	if len(values) != 1 {
+		return "", "", false
+	}
+	h := values[0]
+	if len(h) < 55 || h[2] != '-' || h[35] != '-' || h[52] != '-' {
+		return "", "", false
+	}
+	if !isLowerHex(h[0:2]) || h[0:2] == "ff" {
+		return "", "", false
+	}
+	if h[0:2] == "00" && len(h) != 55 {
+		return "", "", false
+	}
+	if len(h) > 55 && h[55] != '-' {
+		return "", "", false
+	}
+	traceID, parentID = h[3:35], h[36:52]
+	if !isLowerHex(traceID) || allZero(traceID) || !isLowerHex(parentID) || allZero(parentID) {
+		return "", "", false
+	}
+	if !isLowerHex(h[53:55]) {
+		return "", "", false
+	}
+	return traceID, parentID, true
+}
+
+// isLowerHex reports whether s is made only of the digits 0-9 and the letters a-f.
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// allZero reports whether s is made only of zeros.
+func allZero(s string) bool { return strings.Trim(s, "0") == "" }
