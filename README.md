@@ -176,6 +176,39 @@ To see every statement a request ran, set `LOG_SQL=1` (or the variable named by
 `SQLEnv`). The request line then has a `sql` field with the statements (placeholders
 only, up to 60 per request). This is a diagnostic; leave it off normally.
 
+### Configure the middleware
+
+`Middleware()` takes no options. `MiddlewareWith` takes these, and `Middleware()` is the same
+as `MiddlewareWith(logx.MiddlewareOptions{})`:
+
+```go
+r.Use(logx.MiddlewareWith(logx.MiddlewareOptions{
+	// Successful requests to these route patterns write no request line.
+	Quiet: []string{"/ready", "/items/:id"},
+	// Requests that take at least this long get "slow": true and are logged at WARN.
+	SlowRequest: 500 * time.Millisecond,
+	// Read the W3C "traceparent" header and add trace_id and parent_span_id to the lines.
+	Traceparent: true,
+	// The metrics to feed. Nil means logx.DefaultMetrics.
+	Metrics: shopMetrics,
+}))
+```
+
+- **`Quiet`** lists route patterns, as in `/orders/:id`, not paths. A quiet request with a
+  status below 400 writes no request line. `/healthz` is quiet whether or not it is listed.
+  Quiet requests are still counted in the metrics. A failure (400 and above) or a panic on a
+  quiet route is logged, and so is a slow one. The lines the handler logs itself are not affected.
+- **`SlowRequest`** marks a request that takes at least this long. The request line then has
+  `"slow": true`, and a line that would be `INFO` becomes `WARN`. Zero (the default) turns it off.
+  A slow request is always logged, even on a quiet route or on `/healthz`.
+- **`Traceparent`** turns on reading the `traceparent` header of the W3C Trace Context standard.
+  When the header is valid, every line of the request gets `trace_id` and `parent_span_id`, the
+  handler's lines and the database lines too. A header that is not valid (for example two of them,
+  upper-case hex, or all-zero ids) is ignored: the fields are left out and the request is served
+  normally. Nothing about the invalid header is logged.
+- **`Metrics`** is the `*Metrics` that receives the route metrics. Nil means `DefaultMetrics`, so
+  `MetricsHandler` serves them. Another `Metrics` is served with its own `Handler`, below.
+
 ### Expose metrics with a token
 
 ```go
@@ -193,10 +226,12 @@ For every route pattern and method it serves:
 | `request_errors_total`     | counter   | Responses with status 500 or above |
 | `request_db_seconds_total` | counter   | Time spent in database statements  |
 | `request_db_queries_total` | counter   | Number of database statements      |
+| `requests_in_flight`       | gauge     | Requests inside the middleware now |
 
-Labels are `method` and `route` (the pattern, such as `/orders/:id`, not the path).
-Requests that match no route are not counted. Metrics live in memory and reset when the
-process restarts.
+The first four have labels `method` and `route` (the pattern, such as `/orders/:id`, not the path).
+Requests that match no route are not counted in them. `requests_in_flight` has no labels, and it
+does count those requests. A scrape that passes through the middleware counts itself while it runs.
+Metrics live in memory and reset when the process restarts.
 
 Prometheus can scrape it like this:
 
@@ -217,6 +252,15 @@ logx.MetricSources = append(logx.MetricSources, func(w io.Writer) {
 })
 ```
 
+To serve only one `Metrics`, use its `Handler`. It has the same token rules as `MetricsHandler`,
+but it does not include `MetricSources`:
+
+```go
+orders := logx.NewMetrics("orders_")
+r.Use(logx.MiddlewareWith(logx.MiddlewareOptions{Metrics: orders}))
+r.GET("/orders-metrics", orders.Handler(os.Getenv("METRICS_TOKEN")))
+```
+
 ### Use a metric prefix
 
 Set `MetricPrefix` so the names do not clash with other metrics:
@@ -225,6 +269,9 @@ Set `MetricPrefix` so the names do not clash with other metrics:
 logx.Setup(logx.Options{MetricPrefix: "shop_"})
 // shop_request_duration_seconds, shop_request_errors_total, ...
 ```
+
+`MetricPrefix` applies only to `DefaultMetrics`. For another `Metrics`, pass the prefix to
+`NewMetrics`, as in the example above.
 
 ## Options
 
@@ -255,11 +302,16 @@ All fields are optional.
 | `client_ip`   | Client IP, as Gin sees it. |
 | `query_keys`  | Names of the query parameters, never their values. Only when there are some. |
 | `user_agent`  | First 120 characters of the user agent. Only when there is one. |
+| `slow`        | `true` when the request took at least `SlowRequest`. Only then. |
+| `trace_id`    | With `Traceparent`: the trace id of a valid `traceparent` header. On every line of the request. |
+| `parent_span_id` | With `Traceparent`: the parent id of a valid `traceparent` header. On every line of the request. |
 | `error`       | For status 400 and above: the `error` field of a JSON error answer (first 300 characters). |
 | `sql`         | Only with `LOG_SQL=1`: the statements, with placeholders. |
 
-The level follows the status: `INFO` below 400, `WARN` for 4xx, `ERROR` for 5xx.
-A successful request to `/healthz` is not logged, so health probes do not flood the log.
+The level follows the status: `INFO` below 400, `WARN` for 4xx, `ERROR` for 5xx. A slow
+request is at least `WARN`, even when its status is 200.
+A successful request to `/healthz` is not logged, so health probes do not flood the log, unless
+it is slow and `SlowRequest` is set. Routes listed in `Quiet` are treated the same way.
 
 A caller-supplied `X-Request-ID` is kept only when it is 1 to 64 characters of letters,
 digits, `-` and `_`. Anything else is replaced with a new random id, so a caller cannot
