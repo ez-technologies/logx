@@ -1,10 +1,11 @@
-"""SessionStart and PreToolUse hook for cloud sessions: heartbeat, checkpoint, stop signal, hard ceiling.
+"""SessionStart and PreToolUse hook for cloud sessions: heartbeat, save, stop signal, hard ceiling.
 
-Every EZC_EVERY tool calls it commits and pushes the work, writes one status line to
-claude/status-<id> and reads `control` from the branch test/cloud-control ("stop" stops).
-Call number EZC_MAX+1 and every later one is refused. A stop saves the work first.
-A timer started at SessionStart also writes the status every EZC_BEAT seconds, EZC_BEATS times.
-It runs on the machine: the model is not asked, and nothing is printed into its context.
+Every EZC_EVERY tool calls, and every EZC_BEAT seconds from a timer (EZC_BEATS times), one
+temporary commit on top of HEAD replaces the branch claude/tmp-<id>. Its tree is the work not yet
+committed and its message is the status. The session's branch, HEAD and index are left alone.
+`control` on the branch test/cloud-control saying "stop" stops the session. Call number
+EZC_MAX+1 and every later one is refused. A stop saves first.
+The timer runs on the machine: the model is not asked, and nothing is printed into its context.
 The repository is public: the status holds counts, tool names and words of ours, never session text.
 """
 import contextlib
@@ -25,11 +26,12 @@ BAD_LINES = re.compile(r"gh[pousr]_[A-Za-z0-9]{36}|github_pat_\w{60}|sk-ant-[\w-
                        r"(password|passwd|secret|api_?key|token)[\"']?\s*[:=]\s*[\"'][^\"'\s]{16,}", re.I)
 
 
-def git(*args, stdin=""):
+def git(*args, stdin="", index=None):
     """The command's output, or None when it failed or hung."""
     try:
         p = subprocess.run(["git", "-C", os.environ["CLAUDE_PROJECT_DIR"], *args], input=stdin,
-                           capture_output=True, text=True, errors="replace", timeout=30)
+                           capture_output=True, text=True, errors="replace", timeout=30,
+                           env=dict(os.environ, GIT_INDEX_FILE=index) if index else None)
     except subprocess.TimeoutExpired:
         return None
     return p.stdout.strip() if p.returncode == 0 else None
@@ -43,35 +45,29 @@ def fetch(branch):
     return git("rev-parse", ref)
 
 
-def checkpoint(sid):
-    """Commits and pushes the work. Returns (short sha or "failed", files left out)."""
-    if git("add", "-A") is None:
-        return "failed", 0
+def snapshot(sid):
+    """The tree of the work as it is now, in an index of our own. Returns (tree or None, files left out)."""
+    index = os.path.join(folder(), sid + ".index")
+    if git("read-tree", "HEAD", index=index) is None or git("add", "-A", index=index) is None:
+        return None, 0
     skipped = 0
-    for name in (git("diff", "--cached", "--name-only", "-z") or "").split("\0"):
+    for name in (git("diff", "--cached", "--name-only", "-z", index=index) or "").split("\0"):
         if not name:
             continue
-        added = git("diff", "--cached", "--unified=0", "--", name) or ""
+        added = git("diff", "--cached", "--unified=0", "--", name, index=index) or ""
         if BAD_NAMES.search(name) or any(l.startswith("+") and BAD_LINES.search(l) for l in added.split("\n")):
-            git("reset", "-q", "--", name)
+            git("reset", "-q", "HEAD", "--", name, index=index)
             skipped += 1
-    if git("diff", "--cached", "--quiet") is None and git("commit", "-qm", "checkpoint (hook)") is None:
-        return "failed", skipped
-    branch = git("branch", "--show-current") or ""
-    if not branch.startswith("claude/"):
-        branch = "claude/ckpt-" + sid
-    if git("push", "-q", "origin", "HEAD:refs/heads/" + branch) is None:
-        return "failed", skipped
-    return git("rev-parse", "--short", "HEAD"), skipped
+    return git("write-tree", index=index), skipped
 
 
-def report(sid, line):
-    ref = "claude/status-" + sid
-    parent = fetch(ref)
-    tree = git("mktree")
-    commit = git("commit-tree", tree, *(["-p", parent] if parent else []), "-m", line)
-    if commit:
-        git("push", "-q", "origin", f"{commit}:refs/heads/{ref}")
+def save(sid, state, most):
+    """Replaces the temporary branch with the work and the status. Returns its short sha or "failed"."""
+    tree, state["skipped"] = snapshot(sid)
+    commit = tree and git("commit-tree", tree, "-p", "HEAD", "-m", status(state, most))
+    if not commit or git("push", "-q", "-f", "origin", f"{commit}:refs/heads/claude/tmp-{sid}") is None:
+        return "failed"
+    return commit[:7]
 
 
 def signalled():
@@ -81,7 +77,7 @@ def signalled():
 
 def last_reported(sid):
     """The count in the last status, for a session whose machine was replaced."""
-    commit = fetch("claude/status-" + sid)
+    commit = fetch("claude/tmp-" + sid)
     if not commit:
         return 0
     found = re.search(r"calls=(\d+)", git("log", "-1", "--format=%s", commit) or "")
@@ -115,7 +111,7 @@ def status(state, most):
     with contextlib.suppress(OSError):
         seen = max(seen, os.path.getmtime(path))
     return (f"calls={state['calls']} max={most} state={'stopped' if state['stopped'] else 'running'} "
-            f"reason={state.get('reason') or '-'} ckpt={state.get('ckpt') or '-'} skipped={state.get('skipped', 0)} "
+            f"reason={state.get('reason') or '-'} skipped={state.get('skipped', 0)} "
             f"{usage(path)} last={state.get('last') or '-'} idle_s={int(time.time() - seen)} "
             f"at={time.strftime('%H:%M:%SZ', time.gmtime())}")
 
@@ -149,7 +145,7 @@ def beat(sid):
         for _ in range(int(os.environ.get("EZC_BEATS", "240"))):
             time.sleep(float(os.environ.get("EZC_BEAT", "60")))
             with session(sid) as state:
-                report(sid, status(state, most))
+                save(sid, state, most)
 
 
 def start_timer(sid):
@@ -188,11 +184,10 @@ def main():
         state["stopped"], state["reason"] = reason is not None, reason
         if not (reason or due):
             return
-        state["ckpt"], state["skipped"] = checkpoint(sid)
-        report(sid, status(state, most))
+        saved = save(sid, state, most)
     if reason:
         why = (f"Stopped by the checkpoint hook ({reason}) after {state['calls']} tool calls. "
-               f"Work saved: {state['ckpt']}.")
+               f"Work saved on claude/tmp-{sid}: {saved}.")
         print(json.dumps({"continue": False, "stopReason": why, "hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": why}}))
 

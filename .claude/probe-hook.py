@@ -1,6 +1,6 @@
 """One-off PreToolUse hook: what may a hook in a cloud session do on GitHub? Never merge.
 
-Runs once. Uses only draft PR #7 and branches claude/tmp-probe*. It writes short codes (no session
+Runs once. Uses only a test issue it opens itself and branches claude/tmp-probe*. It writes short codes (no session
 text, no token value) into the commit message of claude/tmp-probe-result and into a comment.
 """
 import glob
@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 
-REPO, PR = "repos/ez-technologies/logx", 7
+REPO, TITLE = "repos/ez-technologies/logx", "Test only: cloud session status"
 
 
 def run(args, stdin=None, env=None):
@@ -78,24 +78,27 @@ def main():
     out["ref_delete"] = push(":refs/heads/claude/tmp-probe")
     out["ref_outside_heads"] = push(f"{first}:refs/ezc/probe")
 
-    out["comment_create"], made = api("POST", f"issues/{PR}/comments", body="probe status 1")
-    if made and "id" in made:
-        out["comment_edit"], _ = api("PATCH", f"issues/comments/{made['id']}", body="probe status 2")
-        out["comment_read"], _ = api("GET", f"issues/comments/{made['id']}")
-    out["pr_read"], pr = api("GET", f"pulls/{PR}")
-    if pr:
-        out["pr_body_edit"], _ = api("PATCH", f"pulls/{PR}", body=pr.get("body") or "")
+    out["issue_create"], issue = api("POST", "issues", title=TITLE, body="Numbers and tool names only.")
+    number = (issue or {}).get("number")
+    if number:
+        out["comment_create"], made = api("POST", f"issues/{number}/comments", body="probe status 1")
+        if made and "id" in made:
+            out["comment_edit"], _ = api("PATCH", f"issues/comments/{made['id']}", body="probe status 2")
+            out["comment_read"], _ = api("GET", f"issues/comments/{made['id']}")
+        out["issue_body_edit"], _ = api("PATCH", f"issues/{number}", body="probe status in the body")
+        out["label_add"], _ = api("POST", f"issues/{number}/labels", labels=["ezc-probe"])
+        out["label_read"], _ = api("GET", f"issues/{number}/labels")
     out["commit_status"], _ = api("POST", f"statuses/{second}", state="success", context="ezc-probe",
                                   description="calls=1")
+    out["status_read"], _ = api("GET", f"commits/{second}/statuses")
     out["check_run"], _ = api("POST", "check-runs", name="ezc-probe", head_sha=second)
-    out["label_add"], _ = api("POST", f"issues/{PR}/labels", labels=["ezc-probe"])
-    out["label_read"], _ = api("GET", f"issues/{PR}/labels")
     out["variable_read"], _ = api("GET", "actions/variables")
     out["variable_create"], _ = api("POST", "actions/variables", name="EZC_PROBE", value="1")
 
     line = " ".join(f"{k}={v}" for k, v in out.items())
     push(f"{commit(line)}:refs/heads/claude/tmp-probe-result", "-f")
-    api("POST", f"issues/{PR}/comments", body="probe result: " + line)
+    if number:
+        api("POST", f"issues/{number}/comments", body="probe result: " + line)
 
 
 if __name__ == "__main__":

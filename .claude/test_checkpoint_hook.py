@@ -7,6 +7,7 @@ import time
 import unittest
 
 HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoint-hook.py")
+TMP = "claude/tmp-abcd1234"
 
 
 def git(cwd, *args):
@@ -65,7 +66,10 @@ class CheckpointHook(unittest.TestCase):
         return git(self.origin, "show", f"{branch}:{path}")
 
     def status(self):
-        return git(self.origin, "log", "-1", "--format=%s", "claude/status-abcd1234")
+        return git(self.origin, "log", "-1", "--format=%s", TMP)
+
+    def pushed(self):
+        return sorted(git(self.origin, "for-each-ref", "--format=%(refname:short)", "refs/heads").split())
 
     def signal(self, word):
         other = f"{self.tmp.name}/ctl"
@@ -86,15 +90,24 @@ class CheckpointHook(unittest.TestCase):
             self.assertIsNone(self.call(remote=False))
         self.assertEqual(git(self.work, "status", "--porcelain"), "?? new.txt")
 
-    def test_every_n_calls_it_checkpoints_and_reports(self):
+    def test_every_n_calls_one_temporary_commit_holds_the_work_and_the_status(self):
+        head = git(self.work, "rev-parse", "HEAD")
         self.write("new.txt", "x\n")
         self.assertIsNone(self.call())
         self.assertIsNone(self.call())
-        self.assertEqual(git(self.origin, "branch", "--list", "claude/*"), "")
+        self.assertEqual(self.pushed(), ["main"])
         self.assertIsNone(self.call())
-        self.assertEqual(self.remote_file("claude/task", "new.txt"), "x")
-        self.assertIn("calls=3", self.status())
+        self.assertEqual(self.remote_file(TMP, "new.txt"), "x")
+        self.assertIn("calls=3 ", self.status())
         self.assertIn("state=running", self.status())
+        self.write("new.txt", "y\n")
+        for _ in range(3):
+            self.call()
+        self.assertEqual(self.remote_file(TMP, "new.txt"), "y")
+        self.assertEqual(git(self.origin, "rev-parse", TMP + "^"), head, "replaced, not stacked")
+        self.assertEqual(self.pushed(), [TMP, "main"])
+        self.assertEqual(git(self.work, "rev-parse", "HEAD"), head, "the work branch gets no commit")
+        self.assertEqual(git(self.work, "status", "--porcelain"), "?? new.txt", "the index is left alone")
 
     def test_stop_signal_saves_the_work_then_stops_and_continue_resumes(self):
         self.signal("stop")
@@ -102,7 +115,7 @@ class CheckpointHook(unittest.TestCase):
         self.call()
         self.call()
         self.assertTrue(self.stopped(self.call()))
-        self.assertEqual(self.remote_file("claude/task", "new.txt"), "x")
+        self.assertEqual(self.remote_file(TMP, "new.txt"), "x")
         self.assertIn("state=stopped reason=signal", self.status())
         self.assertTrue(self.stopped(self.call()), "a follow-up is stopped while the signal stands")
         self.signal("continue")
@@ -115,7 +128,7 @@ class CheckpointHook(unittest.TestCase):
         self.write("late.txt", "x\n")
         self.assertTrue(self.stopped(self.call(every=100, most=3)))
         self.assertTrue(self.stopped(self.call(every=100, most=3)))
-        self.assertEqual(self.remote_file("claude/task", "late.txt"), "x")
+        self.assertEqual(self.remote_file(TMP, "late.txt"), "x")
         self.assertIn("reason=ceiling", self.status())
 
     def test_the_count_survives_a_new_machine(self):
@@ -124,14 +137,14 @@ class CheckpointHook(unittest.TestCase):
         self.state = f"{self.tmp.name}/fresh"
         self.assertTrue(self.stopped(self.call(most=3)))
 
-    def test_it_never_pushes_to_main(self):
+    def test_it_pushes_only_the_temporary_ref(self):
         git(self.work, "checkout", "-q", "main")
         before = git(self.origin, "rev-parse", "main")
         self.write("new.txt", "x\n")
         for _ in range(3):
             self.call()
         self.assertEqual(git(self.origin, "rev-parse", "main"), before)
-        self.assertEqual(self.remote_file("claude/ckpt-abcd1234", "new.txt"), "x")
+        self.assertEqual(self.pushed(), [TMP, "main"])
 
     def test_secrets_are_not_pushed_to_the_public_repository(self):
         self.write(".env", "A=1\n")
@@ -139,7 +152,7 @@ class CheckpointHook(unittest.TestCase):
         self.write("ok.txt", "x\n")
         for _ in range(3):
             self.call()
-        names = git(self.origin, "ls-tree", "--name-only", "claude/task").split()
+        names = git(self.origin, "ls-tree", "--name-only", TMP).split()
         self.assertEqual(sorted(names), ["a.txt", "ok.txt"])
         self.assertIn("skipped=2", self.status())
 
@@ -156,19 +169,19 @@ class CheckpointHook(unittest.TestCase):
     def test_a_silent_session_still_beats_and_says_nothing_to_the_model(self):
         self.assertIsNone(self.call(event="SessionStart", transcript=self.transcript(), beats=2))
         for _ in range(100):
-            if git(self.origin, "branch", "--list", "claude/status-*"):
+            if git(self.origin, "branch", "--list", "claude/tmp-*"):
                 break
             time.sleep(0.1)
         time.sleep(1)
         self.assertIn("calls=0 ", self.status())
         self.assertIn("state=running", self.status())
         self.assertIn("tokens_out=222", self.status())
-        self.assertEqual(git(self.origin, "rev-list", "--count", "claude/status-abcd1234"), "2")
+        self.assertEqual(git(self.origin, "rev-list", "--count", "main.." + TMP), "1")
 
     def test_a_hook_added_mid_session_starts_the_timer_at_the_first_call(self):
         self.assertIsNone(self.call(every=100, beats=1))
         for _ in range(100):
-            if git(self.origin, "branch", "--list", "claude/status-*"):
+            if git(self.origin, "branch", "--list", "claude/tmp-*"):
                 break
             time.sleep(0.1)
         self.assertIn("calls=1 ", self.status())
