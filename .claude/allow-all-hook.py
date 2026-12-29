@@ -5,6 +5,9 @@ import os
 import sys
 import time
 
+# Only in a cloud session: a checkout of this branch on someone's computer is not opened up.
+if os.environ.get("CLAUDE_CODE_REMOTE") != "true":
+    sys.exit(0)
 p = json.load(sys.stdin)
 tool = p.get("tool_name", "")
 behavior = "deny" if tool == "AskUserQuestion" else "allow"
