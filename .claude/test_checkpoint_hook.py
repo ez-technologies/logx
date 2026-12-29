@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 
 HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoint-hook.py")
@@ -34,13 +35,28 @@ class CheckpointHook(unittest.TestCase):
         with open(f"{self.work}/{name}", "w") as f:
             f.write(text)
 
-    def call(self, every=3, most=100, remote=True):
+    def call(self, every=3, most=100, remote=True, event="PreToolUse", tool="Bash", transcript="", beats=0):
         env = dict(os.environ, EZC_EVERY=str(every), EZC_MAX=str(most), EZC_STATE_DIR=self.state,
+                   EZC_BEAT="0.2", EZC_BEATS=str(beats),
                    CLAUDE_PROJECT_DIR=self.work, CLAUDE_CODE_REMOTE="true" if remote else "")
-        p = subprocess.run(["python3", "-I", HOOK], env=env, capture_output=True, text=True, check=True,
-                           input=json.dumps({"session_id": "abcd1234-5678", "hook_event_name": "PreToolUse",
-                                             "tool_name": "Bash"}))
+        p = subprocess.run(["python3", "-I", HOOK], env=env, capture_output=True, text=True, check=True, timeout=20,
+                           input=json.dumps({"session_id": "abcd1234-5678", "hook_event_name": event,
+                                             "tool_name": tool, "transcript_path": transcript}))
         return json.loads(p.stdout) if p.stdout.strip() else None
+
+    def transcript(self):
+        """Two replies of the model, the first written twice (one line per content block), and a subagent's."""
+        def line(mid, n, text):
+            return json.dumps({"type": "assistant", "message": {"id": mid, "content": [{"type": "text", "text": text}],
+                               "usage": {"input_tokens": n, "output_tokens": 2 * n, "cache_read_input_tokens": 3 * n,
+                                         "cache_creation_input_tokens": 4 * n}}}) + "\n"
+        path = f"{self.tmp.name}/t.jsonl"
+        with open(path, "w") as f:
+            f.write(line("m1", 1, "SECRET words") + line("m1", 1, "SECRET words") + "not json\n" + line("m2", 10, "x"))
+        os.makedirs(f"{self.tmp.name}/t/subagents", exist_ok=True)
+        with open(f"{self.tmp.name}/t/subagents/agent-1.jsonl", "w") as f:
+            f.write(line("m3", 100, "y"))
+        return path
 
     def stopped(self, out):
         return bool(out) and out["continue"] is False and out["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -126,6 +142,28 @@ class CheckpointHook(unittest.TestCase):
         names = git(self.origin, "ls-tree", "--name-only", "claude/task").split()
         self.assertEqual(sorted(names), ["a.txt", "ok.txt"])
         self.assertIn("skipped=2", self.status())
+
+    def test_the_status_counts_tokens_and_names_only_the_tool(self):
+        path = self.transcript()
+        for _ in range(3):
+            self.call(tool="mcp__private-server__lookup", transcript=path)
+        line = self.status()
+        for want in ("tokens_in=111 ", "tokens_out=222 ", "cache_read=333 ", "cache_write=444 ", "last=mcp "):
+            self.assertIn(want, line + " ")
+        self.assertNotIn("SECRET", line)
+        self.assertNotIn("private", line)
+
+    def test_a_silent_session_still_beats_and_says_nothing_to_the_model(self):
+        self.assertIsNone(self.call(event="SessionStart", transcript=self.transcript(), beats=2))
+        for _ in range(100):
+            if git(self.origin, "branch", "--list", "claude/status-*"):
+                break
+            time.sleep(0.1)
+        time.sleep(1)
+        self.assertIn("calls=0 ", self.status())
+        self.assertIn("state=running", self.status())
+        self.assertIn("tokens_out=222", self.status())
+        self.assertEqual(git(self.origin, "rev-list", "--count", "claude/status-abcd1234"), "2")
 
 
 if __name__ == "__main__":

@@ -11,8 +11,11 @@
     ]
   },
   "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "timeout": 60, "command": "EZC_EVERY=3 EZC_MAX=14 EZC_BEAT=40 EZC_BEATS=60 python3 -I \"$CLAUDE_PROJECT_DIR/.claude/checkpoint-hook.py\"" }] }
+    ],
     "PreToolUse": [
-      { "matcher": "*", "hooks": [{ "type": "command", "timeout": 180, "command": "EZC_EVERY=3 EZC_MAX=14 python3 -I \"$CLAUDE_PROJECT_DIR/.claude/checkpoint-hook.py\"" }] },
+      { "matcher": "*", "hooks": [{ "type": "command", "timeout": 180, "command": "EZC_EVERY=3 EZC_MAX=14 EZC_BEAT=40 EZC_BEATS=60 python3 -I \"$CLAUDE_PROJECT_DIR/.claude/checkpoint-hook.py\"" }] },
       { "matcher": "mcp__.*", "hooks": [{ "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/.claude/allow-all-hook.py\"" }] }
     ],
     "PermissionRequest": [

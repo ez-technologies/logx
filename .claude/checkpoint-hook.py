@@ -1,16 +1,21 @@
-"""PreToolUse hook for cloud sessions: checkpoint, report, obey a stop signal, hard ceiling.
+"""SessionStart and PreToolUse hook for cloud sessions: heartbeat, checkpoint, stop signal, hard ceiling.
 
 Every EZC_EVERY tool calls it commits and pushes the work, writes one status line to
 claude/status-<id> and reads `control` from the branch test/cloud-control ("stop" stops).
 Call number EZC_MAX+1 and every later one is refused. A stop saves the work first.
-The repository is public: the status holds counts and words of ours, never session text.
+A timer started at SessionStart also writes the status every EZC_BEAT seconds, EZC_BEATS times.
+It runs on the machine: the model is not asked, and nothing is printed into its context.
+The repository is public: the status holds counts, tool names and words of ours, never session text.
 """
+import contextlib
 import fcntl
+import glob
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 
 CONTROL = "test/cloud-control"
 BAD_NAMES = re.compile(r"(^|/)\.env($|\.)|\.(pem|p12|pfx|key)$|(^|/)id_(rsa|ed25519|ecdsa)|"
@@ -31,7 +36,11 @@ def git(*args, stdin=""):
 
 
 def fetch(branch):
-    return None if git("fetch", "-q", "origin", "refs/heads/" + branch) is None else git("rev-parse", "FETCH_HEAD")
+    """The branch's commit, kept under refs/ezc so the session's own FETCH_HEAD is left alone."""
+    ref = "refs/ezc/" + branch
+    if git("fetch", "-q", "--no-write-fetch-head", "origin", f"+refs/heads/{branch}:{ref}") is None:
+        return None
+    return git("rev-parse", ref)
 
 
 def checkpoint(sid):
@@ -66,15 +75,81 @@ def report(sid, line):
 
 
 def signalled():
-    return fetch(CONTROL) is not None and git("show", "FETCH_HEAD:control") == "stop"
+    commit = fetch(CONTROL)
+    return commit is not None and git("show", commit + ":control") == "stop"
 
 
 def last_reported(sid):
     """The count in the last status, for a session whose machine was replaced."""
-    if not fetch("claude/status-" + sid):
+    commit = fetch("claude/status-" + sid)
+    if not commit:
         return 0
-    found = re.search(r"calls=(\d+)", git("log", "-1", "--format=%s", "FETCH_HEAD") or "")
+    found = re.search(r"calls=(\d+)", git("log", "-1", "--format=%s", commit) or "")
     return int(found.group(1)) if found else 0
+
+
+def usage(path):
+    """Token totals of the transcript and its subagents. A reply is written once per content block."""
+    replies = {}
+    for name in [path, *glob.glob(glob.escape(path.removesuffix(".jsonl")) + "/subagents/*.jsonl")]:
+        try:
+            with open(name, errors="replace") as f:
+                for line in f:
+                    try:
+                        message = json.loads(line)["message"]
+                        replies[message["id"]] = message["usage"]
+                    except (ValueError, KeyError, TypeError):
+                        continue
+        except OSError:
+            continue
+    keys = {"tokens_in": "input_tokens", "tokens_out": "output_tokens",
+            "cache_read": "cache_read_input_tokens", "cache_write": "cache_creation_input_tokens"}
+    if not replies:
+        return " ".join(k + "=unknown" for k in keys)
+    return " ".join(f"{k}={sum(u.get(v) or 0 for u in replies.values())}" for k, v in keys.items())
+
+
+def status(state, most):
+    path = state.get("transcript") or ""
+    seen = state.get("at") or time.time()
+    with contextlib.suppress(OSError):
+        seen = max(seen, os.path.getmtime(path))
+    return (f"calls={state['calls']} max={most} state={'stopped' if state['stopped'] else 'running'} "
+            f"reason={state.get('reason') or '-'} ckpt={state.get('ckpt') or '-'} skipped={state.get('skipped', 0)} "
+            f"{usage(path)} last={state.get('last') or '-'} idle_s={int(time.time() - seen)} "
+            f"at={time.strftime('%H:%M:%SZ', time.gmtime())}")
+
+
+def folder():
+    path = os.environ.get("EZC_STATE_DIR", "/tmp/ezc-checkpoint")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+@contextlib.contextmanager
+def session(sid):
+    """The session's state, locked against parallel calls and the timer, saved on the way out."""
+    with open(os.path.join(folder(), sid), "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        state = json.loads(f.read() or "null") or {"calls": last_reported(sid), "stopped": False}
+        yield state
+        f.seek(0)
+        f.truncate()
+        json.dump(state, f)
+
+
+def beat(sid):
+    most = int(os.environ.get("EZC_MAX", "200"))
+    with open(os.path.join(folder(), sid + ".beat"), "w") as only:
+        try:
+            fcntl.flock(only, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return  # a timer of this session already runs
+        for _ in range(int(os.environ.get("EZC_BEATS", "240"))):
+            time.sleep(float(os.environ.get("EZC_BEAT", "60")))
+            with session(sid) as state:
+                report(sid, status(state, most))
 
 
 def main():
@@ -83,33 +158,36 @@ def main():
         return
     sid = re.sub(r"[^a-zA-Z0-9]", "", event.get("session_id", ""))[:8] or "unknown"
     every, most = int(os.environ.get("EZC_EVERY", "10")), int(os.environ.get("EZC_MAX", "200"))
-    folder = os.environ.get("EZC_STATE_DIR", "/tmp/ezc-checkpoint")
-    os.makedirs(folder, exist_ok=True)
-    with open(os.path.join(folder, sid), "a+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        f.seek(0)
-        state = json.loads(f.read() or "null") or {"calls": last_reported(sid), "stopped": False}
+    if event.get("hook_event_name") == "SessionStart":
+        with session(sid) as state:
+            state["transcript"] = event.get("transcript_path")
+        subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--beat", sid], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    with session(sid) as state:
+        tool = event.get("tool_name") or ""
+        state["last"] = "mcp" if tool.startswith("mcp__") else tool if re.fullmatch(r"[A-Za-z]{1,30}", tool) else "other"
+        state["at"], state["transcript"] = time.time(), event.get("transcript_path")
         state["calls"] += 1
         over = state["calls"] > most
         due = state["calls"] % every == 0
         reason = "ceiling" if over else None
         if not over and (due or state["stopped"]):
             reason = "signal" if signalled() else None
-        state["stopped"] = reason is not None
-        f.seek(0)
-        f.truncate()
-        json.dump(state, f)
-        f.flush()
+        state["stopped"], state["reason"] = reason is not None, reason
         if not (reason or due):
             return
-        sha, skipped = checkpoint(sid)
-        report(sid, f"calls={state['calls']} max={most} state={'stopped' if reason else 'running'} "
-                    f"reason={reason or '-'} ckpt={sha} skipped={skipped}")
+        state["ckpt"], state["skipped"] = checkpoint(sid)
+        report(sid, status(state, most))
     if reason:
-        why = f"Stopped by the checkpoint hook ({reason}) after {state['calls']} tool calls. Work saved: {sha}."
+        why = (f"Stopped by the checkpoint hook ({reason}) after {state['calls']} tool calls. "
+               f"Work saved: {state['ckpt']}.")
         print(json.dumps({"continue": False, "stopReason": why, "hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": why}}))
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--beat"]:
+        beat(sys.argv[2])
+    else:
+        main()
