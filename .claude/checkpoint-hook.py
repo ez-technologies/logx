@@ -3,7 +3,8 @@
 Every EZC_EVERY tool calls, and every EZC_BEAT seconds from a timer (EZC_BEATS times), one
 temporary commit on top of HEAD replaces the branch claude/tmp-<id>. Its tree is the work not yet
 committed and its message is the status. The session's branch, HEAD and index are left alone.
-`control` on the branch test/cloud-control saying "stop" stops the session. Call number
+The same status is one comment, edited in place, on the task's issue EZC_ISSUE of EZC_REPO.
+The label ezc-stop on that issue stops the session. Call number
 EZC_MAX+1 and every later one is refused. A stop saves first.
 The timer runs on the machine: the model is not asked, and nothing is printed into its context.
 The repository is public: the status holds counts, tool names and words of ours, never session text.
@@ -18,7 +19,7 @@ import subprocess
 import sys
 import time
 
-CONTROL = "test/cloud-control"
+STOP_LABEL = "ezc-stop"
 BAD_NAMES = re.compile(r"(^|/)\.env($|\.)|\.(pem|p12|pfx|key)$|(^|/)id_(rsa|ed25519|ecdsa)|"
                        r"(^|/)(\.netrc|credentials|secrets?)(\.(json|ya?ml))?$")
 BAD_LINES = re.compile(r"gh[pousr]_[A-Za-z0-9]{36}|github_pat_\w{60}|sk-ant-[\w-]{40}|AKIA[0-9A-Z]{16}|"
@@ -61,18 +62,53 @@ def snapshot(sid):
     return git("write-tree", index=index), skipped
 
 
+def api(method, path, body=None):
+    """GitHub's REST API through gh, which the session's proxy signs. None when it failed."""
+    env = dict(os.environ)
+    env.setdefault("GH_TOKEN", "proxy-injected")
+    args = ["gh", "api", "-X", method, f"repos/{os.environ.get('EZC_REPO', '')}/{path}"]
+    try:
+        p = subprocess.run(args + (["--input", "-"] if body else []), input=json.dumps(body) if body else "",
+                           capture_output=True, text=True, timeout=30, env=env)
+        return json.loads(p.stdout) if p.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def publish(sid, state, line):
+    """Writes the status into the session's one comment on the task's issue."""
+    issue = os.environ.get("EZC_ISSUE", "")
+    if not issue.isdigit():
+        return
+    marker = f"<!-- ezc:{sid} -->"
+    if not state.get("comment"):
+        for c in api("GET", f"issues/{issue}/comments?per_page=100") or []:
+            if marker in c.get("body", ""):
+                state["comment"] = c["id"]
+    body = {"body": f"{marker}\n`{line}`"}
+    if state.get("comment"):
+        api("PATCH", f"issues/comments/{state['comment']}", body)
+    else:
+        state["comment"] = (api("POST", f"issues/{issue}/comments", body) or {}).get("id")
+
+
 def save(sid, state, most):
-    """Replaces the temporary branch with the work and the status. Returns its short sha or "failed"."""
+    """Saves the work on the temporary branch and reports. Returns the short sha or "failed"."""
     tree, state["skipped"] = snapshot(sid)
-    commit = tree and git("commit-tree", tree, "-p", "HEAD", "-m", status(state, most))
+    line = status(state, most)
+    commit = tree and git("commit-tree", tree, "-p", "HEAD", "-m", line)
     if not commit or git("push", "-q", "-f", "origin", f"{commit}:refs/heads/claude/tmp-{sid}") is None:
+        publish(sid, state, line + " saved=failed")
         return "failed"
+    publish(sid, state, f"{line} saved={commit[:7]}")
     return commit[:7]
 
 
 def signalled():
-    commit = fetch(CONTROL)
-    return commit is not None and git("show", commit + ":control") == "stop"
+    """Only someone with rights on the repository can label an issue, also on a public one."""
+    issue = os.environ.get("EZC_ISSUE", "")
+    labels = api("GET", f"issues/{issue}/labels") if issue.isdigit() else None
+    return any(label.get("name") == STOP_LABEL for label in labels or [])
 
 
 def last_reported(sid):

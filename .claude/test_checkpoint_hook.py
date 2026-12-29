@@ -10,6 +10,29 @@ HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoint-hook
 TMP = "claude/tmp-abcd1234"
 
 
+FAKE_GH = """#!/usr/bin/env python3
+import json, os, sys
+db = os.environ["FAKE_GH_DB"]
+data = json.load(open(db)) if os.path.exists(db) else {"comments": [], "labels": []}
+method, path = sys.argv[3], sys.argv[4]
+body = json.loads(sys.stdin.read()) if "--input" in sys.argv else None
+if os.path.exists(db + ".down"):
+    sys.exit(1)
+if path.endswith("/labels"):
+    out = [{"name": n} for n in data["labels"]]
+elif method == "POST":
+    out = {"id": len(data["comments"]) + 1, "body": body["body"]}
+    data["comments"].append(out)
+elif method == "PATCH":
+    out = data["comments"][int(path.rsplit("/", 1)[1]) - 1]
+    out["body"] = body["body"]
+else:
+    out = data["comments"]
+json.dump(data, open(db, "w"))
+print(json.dumps(out))
+"""
+
+
 def git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
@@ -28,6 +51,11 @@ class CheckpointHook(unittest.TestCase):
         git(self.work, "commit", "-qm", "base")
         git(self.work, "push", "-q", "origin", "HEAD:main")
         git(self.work, "checkout", "-qb", "claude/task")
+        os.mkdir(f"{t}/bin")
+        with open(f"{t}/bin/gh", "w") as f:
+            f.write(FAKE_GH)
+        os.chmod(f"{t}/bin/gh", 0o755)
+        self.db = f"{t}/gh.json"
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -38,7 +66,8 @@ class CheckpointHook(unittest.TestCase):
 
     def call(self, every=3, most=100, remote=True, event="PreToolUse", tool="Bash", transcript="", beats=0):
         env = dict(os.environ, EZC_EVERY=str(every), EZC_MAX=str(most), EZC_STATE_DIR=self.state,
-                   EZC_BEAT="0.2", EZC_BEATS=str(beats),
+                   EZC_BEAT="0.2", EZC_BEATS=str(beats), EZC_ISSUE="9", EZC_REPO="o/r",
+                   PATH=f"{self.tmp.name}/bin:" + os.environ["PATH"], FAKE_GH_DB=self.db,
                    CLAUDE_PROJECT_DIR=self.work, CLAUDE_CODE_REMOTE="true" if remote else "")
         p = subprocess.run(["python3", "-I", HOOK], env=env, capture_output=True, text=True, check=True, timeout=20,
                            input=json.dumps({"session_id": "abcd1234-5678", "hook_event_name": event,
@@ -71,18 +100,17 @@ class CheckpointHook(unittest.TestCase):
     def pushed(self):
         return sorted(git(self.origin, "for-each-ref", "--format=%(refname:short)", "refs/heads").split())
 
+    def issue(self):
+        if not os.path.exists(self.db):
+            return {"comments": [], "labels": []}
+        with open(self.db) as f:
+            return json.load(f)
+
     def signal(self, word):
-        other = f"{self.tmp.name}/ctl"
-        if not os.path.isdir(other):
-            git(self.tmp.name, "clone", "-q", self.origin, other)
-            git(other, "config", "user.email", "t@example.com")
-            git(other, "config", "user.name", "t")
-            git(other, "checkout", "-qb", "test/cloud-control")
-        with open(f"{other}/control", "w") as f:
-            f.write(word + "\n")
-        git(other, "add", "-A")
-        git(other, "commit", "-qm", word)
-        git(other, "push", "-q", "origin", "test/cloud-control")
+        data = self.issue()
+        data["labels"] = ["ezc-stop"] if word == "stop" else []
+        with open(self.db, "w") as f:
+            json.dump(data, f)
 
     def test_outside_the_cloud_it_does_nothing(self):
         self.write("new.txt", "x\n")
@@ -185,6 +213,22 @@ class CheckpointHook(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertIn("calls=1 ", self.status())
+
+    def test_the_status_is_one_comment_on_the_task_issue_edited_in_place(self):
+        for _ in range(9):
+            self.call()
+        comments = self.issue()["comments"]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("<!-- ezc:abcd1234 -->", comments[0]["body"])
+        self.assertIn("calls=9 ", comments[0]["body"])
+
+    def test_without_the_api_the_work_is_still_saved_and_the_ceiling_holds(self):
+        open(self.db + ".down", "w").close()
+        self.write("new.txt", "x\n")
+        for _ in range(3):
+            self.assertIsNone(self.call(most=3))
+        self.assertTrue(self.stopped(self.call(most=3)))
+        self.assertEqual(self.remote_file(TMP, "new.txt"), "x")
 
 
 if __name__ == "__main__":
