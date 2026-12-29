@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "ask": ["Bash(echo ezcrew-hook-marker)", "Bash(echo ezcrew-hook-control)"]
+  },
+  "hooks": {
+    "PermissionRequest": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/.claude/marker-hook.py\"" }] }
+    ]
+  }
+}
