@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "deny": [
+      "AskUserQuestion",
+      "Bash(git push origin main)",
+      "Bash(git push origin main:*)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(gh pr merge:*)",
+      "mcp__github__merge_pull_request"
+    ]
+  },
+  "hooks": {
+    "PermissionRequest": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR/.claude/allow-all-hook.py\"" }] }
+    ]
+  }
+}
