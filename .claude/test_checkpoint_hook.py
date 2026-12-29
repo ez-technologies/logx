@@ -64,14 +64,15 @@ class CheckpointHook(unittest.TestCase):
         with open(f"{self.work}/{name}", "w") as f:
             f.write(text)
 
-    def call(self, every=3, most=100, remote=True, event="PreToolUse", tool="Bash", transcript="", beats=0):
+    def call(self, every=3, most=100, remote=True, event="PreToolUse", tool="Bash", transcript="", beats=0, prompt=None, file=None):
         env = dict(os.environ, EZC_EVERY=str(every), EZC_MAX=str(most), EZC_STATE_DIR=self.state,
                    EZC_BEAT="0.2", EZC_BEATS=str(beats), EZC_ISSUE="9", EZC_REPO="o/r",
                    PATH=f"{self.tmp.name}/bin:" + os.environ["PATH"], FAKE_GH_DB=self.db,
                    CLAUDE_PROJECT_DIR=self.work, CLAUDE_CODE_REMOTE="true" if remote else "")
         p = subprocess.run(["python3", "-I", HOOK], env=env, capture_output=True, text=True, check=True, timeout=20,
                            input=json.dumps({"session_id": "abcd1234-5678", "hook_event_name": event,
-                                             "tool_name": tool, "transcript_path": transcript}))
+                                             "tool_name": tool, "transcript_path": transcript, "prompt": prompt,
+                                             "tool_input": {"file_path": file} if file else {}}))
         return json.loads(p.stdout) if p.stdout.strip() else None
 
     def transcript(self):
@@ -89,7 +90,7 @@ class CheckpointHook(unittest.TestCase):
         return path
 
     def stopped(self, out):
-        return bool(out) and out["continue"] is False and out["hookSpecificOutput"]["permissionDecision"] == "deny"
+        return bool(out) and out.get("continue") is False and out["hookSpecificOutput"]["permissionDecision"] == "deny"
 
     def remote_file(self, branch, path):
         return git(self.origin, "show", f"{branch}:{path}")
@@ -229,6 +230,93 @@ class CheckpointHook(unittest.TestCase):
             self.assertIsNone(self.call(most=3))
         self.assertTrue(self.stopped(self.call(most=3)))
         self.assertEqual(self.remote_file(TMP, "new.txt"), "x")
+
+    def used(self, output):
+        """A transcript that gains one reply of `output` output tokens: 5 budget units each."""
+        path = f"{self.tmp.name}/u.jsonl"
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"id": f"m{output}", "usage": {"output_tokens": output}}}) + "\n")
+        return path
+
+    def task(self, budget, transcript="", branch="claude/task-9"):
+        self.assertIsNone(self.call(event="UserPromptSubmit", transcript=transcript,
+                                    prompt=f"Do it.\nezc-task: issue=9 budget={budget} branch={branch}\n"))
+
+    def note(self, transcript, event="PreToolUse", tool="Write"):
+        return self.call(event=event, tool=tool, transcript=transcript, file=f"{self.work}/.ezc/HANDOFF.md")
+
+    def write_note(self, transcript, text="done: a\nleft: b\nstuck on: c\n"):
+        self.assertIsNone(self.note(transcript))
+        os.makedirs(f"{self.work}/.ezc", exist_ok=True)
+        self.write(".ezc/HANDOFF.md", text)
+        return self.note(transcript, event="PostToolUse")
+
+    def refused(self, out):
+        return bool(out) and out.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+
+    def test_over_budget_only_the_note_is_allowed_then_the_branch_is_pushed(self):
+        head = git(self.work, "rev-parse", "HEAD")
+        self.task(1000, self.used(1))
+        self.write("new.txt", "x\n")
+        self.write(".env", "A=1\n")
+        self.assertIsNone(self.call(transcript=self.used(100)))
+        path = self.used(150)
+        out = self.call(transcript=path)
+        self.assertTrue(self.refused(out))
+        self.assertNotIn("continue", out, "the model is still to write the note")
+        self.assertIn(".ezc/HANDOFF.md", out["hookSpecificOutput"]["permissionDecisionReason"])
+        done = self.write_note(path)
+        self.assertFalse(done["continue"])
+        self.assertEqual(self.remote_file("claude/task-9", "new.txt"), "x")
+        self.assertIn("stuck on: c", self.remote_file("claude/task-9", ".ezc/HANDOFF.md"))
+        self.assertNotIn(".env", git(self.origin, "ls-tree", "--name-only", "claude/task-9"))
+        self.assertEqual(git(self.origin, "rev-parse", "claude/task-9^"), head, "one real commit")
+        self.assertNotIn("pulls", self.issue(), "the worker never opens a pull request")
+        self.assertTrue(self.stopped(self.call(transcript=path)))
+
+    def test_what_was_spent_before_the_task_does_not_count(self):
+        path = self.used(10000)
+        self.task(1000, path)
+        self.assertIsNone(self.call(transcript=path))
+
+    def test_a_model_that_writes_no_note_is_stopped_with_a_plain_one(self):
+        self.task(10)
+        self.write("new.txt", "x\n")
+        path = self.used(100)
+        outs = [self.call(transcript=path) for _ in range(4)]
+        self.assertEqual([self.stopped(o) for o in outs], [False, False, False, True])
+        self.assertIn("no note", self.remote_file("claude/task-9", ".ezc/HANDOFF.md"))
+
+    def test_a_turn_that_ends_while_stopping_still_leaves_the_branch(self):
+        self.task(10)
+        self.write("new.txt", "x\n")
+        path = self.used(100)
+        self.call(transcript=path)
+        self.call(event="Stop", transcript=path)
+        self.assertEqual(self.remote_file("claude/task-9", "new.txt"), "x")
+
+    def test_a_new_task_line_continues_on_the_same_branch(self):
+        self.task(10)
+        self.write("new.txt", "x\n")
+        path = self.used(100)
+        self.call(transcript=path)
+        self.write_note(path)
+        self.task(1000, path)
+        self.write("more.txt", "y\n")
+        self.assertIsNone(self.call(transcript=path))
+        path = self.used(900)
+        self.call(transcript=path)
+        self.write_note(path, "done: all\n")
+        self.assertEqual(self.remote_file("claude/task-9", "more.txt"), "y")
+        self.assertEqual(git(self.origin, "rev-list", "--count", "main..claude/task-9"), "2")
+
+    def test_a_task_line_cannot_name_main(self):
+        before = git(self.origin, "rev-parse", "main")
+        self.task(10, branch="main")
+        self.write("new.txt", "x\n")
+        for _ in range(5):
+            self.call(transcript=self.used(100))
+        self.assertEqual(git(self.origin, "rev-parse", "main"), before)
 
 
 if __name__ == "__main__":

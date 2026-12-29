@@ -1,4 +1,4 @@
-"""SessionStart and PreToolUse hook for cloud sessions: heartbeat, save, stop signal, hard ceiling.
+"""Hook for cloud sessions: heartbeat, save, stop signal, token budget per task, hard ceiling.
 
 Every EZC_EVERY tool calls, and every EZC_BEAT seconds from a timer (EZC_BEATS times), one
 temporary commit on top of HEAD replaces the branch claude/tmp-<id>. Its tree is the work not yet
@@ -6,6 +6,9 @@ committed and its message is the status. The session's branch, HEAD and index ar
 The same status is one comment, edited in place, on the task's issue EZC_ISSUE of EZC_REPO.
 The label ezc-stop on that issue stops the session. Call number
 EZC_MAX+1 and every later one is refused. A stop saves first.
+A prompt line `ezc-task: issue=N budget=N branch=claude/...` gives a task its budget (see used()).
+When a task's budget, the signal or the ceiling stops it, only writing .ezc/HANDOFF.md is still
+allowed; then one commit goes to the task's branch. The worker never opens a pull request.
 The timer runs on the machine: the model is not asked, and nothing is printed into its context.
 The repository is public: the status holds counts, tool names and words of ours, never session text.
 """
@@ -20,6 +23,9 @@ import sys
 import time
 
 STOP_LABEL = "ezc-stop"
+TASK = re.compile(r"^ezc-task:[ \t]*issue=(\d+)[ \t]+budget=(\d+)[ \t]+branch=(claude/(?!tmp-)[\w./-]+)[ \t]*$", re.M)
+NOTE = ".ezc/HANDOFF.md"
+WEIGHTS = {"tokens_in": 1, "tokens_out": 5, "cache_write": 1.25, "cache_read": 0.1}  # the price ratios
 BAD_NAMES = re.compile(r"(^|/)\.env($|\.)|\.(pem|p12|pfx|key)$|(^|/)id_(rsa|ed25519|ecdsa)|"
                        r"(^|/)(\.netrc|credentials|secrets?)(\.(json|ya?ml))?$")
 BAD_LINES = re.compile(r"gh[pousr]_[A-Za-z0-9]{36}|github_pat_\w{60}|sk-ant-[\w-]{40}|AKIA[0-9A-Z]{16}|"
@@ -77,7 +83,7 @@ def api(method, path, body=None):
 
 def publish(sid, state, line):
     """Writes the status into the session's one comment on the task's issue."""
-    issue = os.environ.get("EZC_ISSUE", "")
+    issue = issue_of(state)
     if not issue.isdigit():
         return
     marker = f"<!-- ezc:{sid} -->"
@@ -104,9 +110,13 @@ def save(sid, state, most):
     return commit[:7]
 
 
-def signalled():
+def issue_of(state):
+    return str(state.get("issue") or os.environ.get("EZC_ISSUE", ""))
+
+
+def signalled(state):
     """Only someone with rights on the repository can label an issue, also on a public one."""
-    issue = os.environ.get("EZC_ISSUE", "")
+    issue = issue_of(state)
     labels = api("GET", f"issues/{issue}/labels") if issue.isdigit() else None
     return any(label.get("name") == STOP_LABEL for label in labels or [])
 
@@ -137,18 +147,27 @@ def usage(path):
     keys = {"tokens_in": "input_tokens", "tokens_out": "output_tokens",
             "cache_read": "cache_read_input_tokens", "cache_write": "cache_creation_input_tokens"}
     if not replies:
-        return " ".join(k + "=unknown" for k in keys)
-    return " ".join(f"{k}={sum(u.get(v) or 0 for u in replies.values())}" for k, v in keys.items())
+        return {}
+    return {k: sum(u.get(v) or 0 for u in replies.values()) for k, v in keys.items()}
+
+
+def used(path):
+    """What the session cost so far, in input tokens: each kind weighed by its price."""
+    return int(sum(WEIGHTS[k] * n for k, n in usage(path).items()))
 
 
 def status(state, most):
     path = state.get("transcript") or ""
+    totals = usage(path)
+    tokens = " ".join(f"{k}={totals.get(k, 'unknown')}" for k in WEIGHTS)
+    if state.get("budget"):
+        tokens += f" used={used(path) - state['base']} budget={state['budget']}"
     seen = state.get("at") or time.time()
     with contextlib.suppress(OSError):
         seen = max(seen, os.path.getmtime(path))
     return (f"calls={state['calls']} max={most} state={'stopped' if state['stopped'] else 'running'} "
             f"reason={state.get('reason') or '-'} skipped={state.get('skipped', 0)} "
-            f"{usage(path)} last={state.get('last') or '-'} idle_s={int(time.time() - seen)} "
+            f"{tokens} last={state.get('last') or '-'} idle_s={int(time.time() - seen)} "
             f"at={time.strftime('%H:%M:%SZ', time.gmtime())}")
 
 
@@ -195,13 +214,78 @@ def start_timer(sid):
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def handoff(sid, state, most):
+    """Commits the work and the note to the task's branch. Returns what the stop message says."""
+    if not state.get("wrote"):
+        note = os.path.join(os.environ["CLAUDE_PROJECT_DIR"], NOTE)
+        os.makedirs(os.path.dirname(note), exist_ok=True)
+        with open(note, "a") as f:
+            f.write(f"\nStopped ({state['wrapping']}) after {state['calls']} tool calls; "
+                    "no note from the model for this stop.\n")
+    tree, state["skipped"] = snapshot(sid)
+    commit = tree and git("commit-tree", tree, "-p", "HEAD", "-m", f"handoff: stopped ({state['wrapping']})")
+    pushed = commit and git("push", "-q", "origin", f"{commit}:refs/heads/{state['branch']}") is not None
+    if pushed:
+        git("reset", "-q", commit)  # HEAD and index only: the next round builds on this commit
+    state["done"], state["stopped"], state["reason"] = True, True, state["wrapping"]
+    saved = save(sid, state, most)
+    return f"Pushed to {state['branch']}." if pushed else f"The push to the branch failed; saved: {saved}."
+
+
+def stop(why, event="PreToolUse", final=True):
+    """Refuses the tool; `final` also ends the turn."""
+    out = {"continue": False, "stopReason": why} if final else {}
+    if event == "PreToolUse":
+        out["hookSpecificOutput"] = {"hookEventName": event, "permissionDecision": "deny",
+                                     "permissionDecisionReason": why}
+    print(json.dumps(out))
+
+
+def note_tool(event):
+    path = (event.get("tool_input") or {}).get("file_path") or ""
+    return (event.get("tool_name") in ("Read", "Write", "Edit")
+            and os.path.realpath(path) == os.path.realpath(os.path.join(os.environ["CLAUDE_PROJECT_DIR"], NOTE)))
+
+
+def wrap_up(sid, state, most, event):
+    """A task that must stop: the note may still be written, nothing else."""
+    state["tries"] = state.get("tries", 0) + 1
+    if note_tool(event) and state["tries"] <= 8:
+        return
+    if state["tries"] <= 3:
+        stop(f"Stop working: {state['wrapping']}. Write {NOTE} now with three short sections, Done, Left and "
+             "Stuck on (no secrets, the repository is public). No other tool will run.", final=False)
+        return
+    stop(handoff(sid, state, most))
+
+
 def main():
     event = json.load(sys.stdin)
     if os.environ.get("CLAUDE_CODE_REMOTE") != "true":
         return
     sid = re.sub(r"[^a-zA-Z0-9]", "", event.get("session_id", ""))[:8] or "unknown"
     every, most = int(os.environ.get("EZC_EVERY", "10")), int(os.environ.get("EZC_MAX", "200"))
-    if event.get("hook_event_name") == "SessionStart":
+    kind = event.get("hook_event_name")
+    if kind == "UserPromptSubmit":
+        task = TASK.search(event.get("prompt") or "")
+        if task:
+            with session(sid) as state:
+                state.update(issue=task[1], budget=int(task[2]), branch=task[3], base=used(event.get("transcript_path") or ""),
+                             wrapping=None, wrote=False, done=False, tries=0, stopped=False, reason=None, comment=None)
+        return
+    if kind in ("PostToolUse", "Stop"):
+        with session(sid) as state:
+            if not state.get("wrapping") or state.get("done"):
+                return
+            if kind == "PostToolUse":
+                if not note_tool(event) or event.get("tool_name") == "Read":
+                    return
+                state["wrote"] = True
+            why = handoff(sid, state, most)
+        if kind == "PostToolUse":
+            stop(why, kind)
+        return
+    if kind == "SessionStart":
         with session(sid) as state:
             state["transcript"] = event.get("transcript_path")
         start_timer(sid)
@@ -212,11 +296,23 @@ def main():
         state["last"] = "mcp" if tool.startswith("mcp__") else tool if re.fullmatch(r"[A-Za-z]{1,30}", tool) else "other"
         state["at"], state["transcript"] = time.time(), event.get("transcript_path")
         state["calls"] += 1
+        if state.get("done"):
+            stop(f"This task was stopped ({state['reason']}). A new ezc-task line starts another round.")
+            return
+        if state.get("wrapping"):
+            wrap_up(sid, state, most, event)
+            return
         over = state["calls"] > most
         due = state["calls"] % every == 0
-        reason = "ceiling" if over else None
-        if not over and (due or state["stopped"]):
-            reason = "signal" if signalled() else None
+        spent = state.get("budget") and used(state["transcript"] or "") - state["base"] >= state["budget"]
+        reason = "ceiling" if over else "budget" if spent else None
+        if not reason and (due or state["stopped"]):
+            reason = "signal" if signalled(state) else None
+        if reason and state.get("branch"):
+            state["wrapping"] = reason
+            save(sid, state, most)
+            wrap_up(sid, state, most, event)
+            return
         state["stopped"], state["reason"] = reason is not None, reason
         if not (reason or due):
             return
