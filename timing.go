@@ -60,6 +60,7 @@ type routeKey struct{ method, route string }
 
 // Metrics holds per-route counters in memory, cheap enough to keep on all the time:
 // one short lock per request and a fixed number of routes (patterns, not paths).
+// The zero value is ready to use and has no prefix.
 type Metrics struct {
 	mu       sync.Mutex
 	prefix   string
@@ -87,6 +88,9 @@ func (m *Metrics) Observe(method, route string, status int, d, db time.Duration,
 	r := m.routes[k]
 	if r == nil {
 		r = &routeStat{}
+		if m.routes == nil { // a Metrics not made by NewMetrics
+			m.routes = map[routeKey]*routeStat{}
+		}
 		m.routes[k] = r
 	}
 	r.count++
