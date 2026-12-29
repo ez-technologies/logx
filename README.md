@@ -97,14 +97,16 @@ and counters, here with the prefix `shop_`.
 
 ### Set the level and format from the environment
 
-`Setup` reads two variables:
+`Setup` reads three variables:
 
 | Variable     | Values                                          | Default |
 | ------------ | ----------------------------------------------- | ------- |
 | `LOG_LEVEL`  | `debug`, `info`, `warn` (or `warning`), `error` | `info`  |
 | `LOG_FORMAT` | `json`, `text`, `gcp`                           | `json`  |
+| `LOG_SQL`    | `1` lists each request's SQL on its line        | off     |
 
-Values are not case sensitive. An unknown level means `info`; an unknown format means `json`.
+Level and format values are not case sensitive. An unknown level means `info`; an unknown format means `json`.
+`LOG_SQL` is on only when it is exactly `1`.
 
 ```sh
 LOG_LEVEL=debug LOG_FORMAT=text ./server
