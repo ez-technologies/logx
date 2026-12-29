@@ -21,13 +21,19 @@ import (
 // captured runs a request through the middleware and returns the log lines it wrote.
 func captured(t *testing.T, register func(r *gin.Engine), req *http.Request) (*httptest.ResponseRecorder, []map[string]any) {
 	t.Helper()
+	return capturedWith(t, MiddlewareOptions{}, register, req)
+}
+
+// capturedWith is captured for a middleware built with MiddlewareWith(opts).
+func capturedWith(t *testing.T, opts MiddlewareOptions, register func(r *gin.Engine), req *http.Request) (*httptest.ResponseRecorder, []map[string]any) {
+	t.Helper()
 	var out bytes.Buffer
 	prev := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prev) })
 	setup(&out, "debug", "json", "example-service")
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.Use(Middleware())
+	r.Use(MiddlewareWith(opts))
 	register(r)
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)

@@ -194,9 +194,23 @@ For every route pattern and method it serves:
 | `request_db_seconds_total` | counter   | Time spent in database statements  |
 | `request_db_queries_total` | counter   | Number of database statements      |
 
+There is also one gauge, with no labels:
+
+| Metric                | Type  | Meaning                                                  |
+| --------------------- | ----- | -------------------------------------------------------- |
+| `requests_in_flight`  | gauge | Requests inside the middleware right now                 |
+
 Labels are `method` and `route` (the pattern, such as `/orders/:id`, not the path).
 Requests that match no route are not counted. Metrics live in memory and reset when the
 process restarts.
+
+To serve only one `Metrics` (for example one built with `logx.NewMetrics("worker_")`), use its
+`Handler`. It has the same token rules, and it does not include `MetricSources`:
+
+```go
+worker := logx.NewMetrics("worker_")
+r.GET("/worker/metrics", worker.Handler(os.Getenv("METRICS_TOKEN")))
+```
 
 Prometheus can scrape it like this:
 
@@ -216,6 +230,33 @@ logx.MetricSources = append(logx.MetricSources, func(w io.Writer) {
 	fmt.Fprintf(w, "shop_open_carts %d\n", openCarts())
 })
 ```
+
+### Quiet routes, slow requests and trace context
+
+`Middleware()` takes no settings. For more control, use `MiddlewareWith`:
+
+```go
+r.Use(logx.MiddlewareWith(logx.MiddlewareOptions{
+	Quiet:       []string{"/poll", "/internal/ping"},
+	SlowRequest: 500 * time.Millisecond,
+	Traceparent: true,
+}))
+```
+
+- **`Quiet`** lists route patterns (as in `c.FullPath()`) whose successful requests (status below
+  400) write no request line. Their metrics are still counted. Failed requests on these routes are
+  logged as usual. `/healthz` is quiet on success whether or not you list it.
+- **`SlowRequest`** marks any request that takes at least this long: its request line gets
+  `"slow": true`, and an `INFO` line becomes `WARN`. A slow request is always logged, even on a quiet
+  route (a slow health probe is worth a line). A request that is not slow has no `slow` field. Zero,
+  the default, turns this off.
+- **`Traceparent`** reads the W3C Trace Context `traceparent` header. When the header is valid, every
+  line of the request has `trace_id` and `parent_span_id`: the request line, the lines your handlers
+  log with `logx.From`, and the lines from `logx.Gorm`. A missing, repeated or invalid header is
+  ignored: the request is served and logged with no trace fields. Off by default, because it trusts
+  the caller's trace ids.
+- **`Metrics`** is where the route metrics go. Nil means `logx.DefaultMetrics`, which is what
+  `Middleware()` uses.
 
 ### Use a metric prefix
 
@@ -257,9 +298,14 @@ All fields are optional.
 | `user_agent`  | First 120 characters of the user agent. Only when there is one. |
 | `error`       | For status 400 and above: the `error` field of a JSON error answer (first 300 characters). |
 | `sql`         | Only with `LOG_SQL=1`: the statements, with placeholders. |
+| `slow`        | `true` when the request took at least `SlowRequest`. Absent otherwise. |
+| `trace_id`    | Only with `Traceparent`, when the header is valid: the trace id. Set on every line of the request. |
+| `parent_span_id` | Only with `Traceparent`, when the header is valid: the parent span id. Set on every line of the request. |
 
-The level follows the status: `INFO` below 400, `WARN` for 4xx, `ERROR` for 5xx.
-A successful request to `/healthz` is not logged, so health probes do not flood the log.
+The level follows the status: `INFO` below 400, `WARN` for 4xx, `ERROR` for 5xx, and `WARN` for a
+slow request that would otherwise be `INFO`.
+A successful request to `/healthz` is not logged, so health probes do not flood the log. Other
+routes can be made quiet with `MiddlewareWith`.
 
 A caller-supplied `X-Request-ID` is kept only when it is 1 to 64 characters of letters,
 digits, `-` and `_`. Anything else is replaced with a new random id, so a caller cannot

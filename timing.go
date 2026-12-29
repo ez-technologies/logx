@@ -61,9 +61,10 @@ type routeKey struct{ method, route string }
 // Metrics holds per-route counters in memory, cheap enough to keep on all the time:
 // one short lock per request and a fixed number of routes (patterns, not paths).
 type Metrics struct {
-	mu     sync.Mutex
-	prefix string
-	routes map[routeKey]*routeStat
+	mu       sync.Mutex
+	prefix   string
+	routes   map[routeKey]*routeStat
+	inFlight atomic.Int64 // requests inside the middleware that feeds these metrics
 }
 
 // NewMetrics returns empty metrics whose names start with prefix (for example "app_").
@@ -133,20 +134,34 @@ func (m *Metrics) Render(w io.Writer) {
 		fmt.Fprintf(w, "%srequest_db_seconds_total{%s} %g\n", p, l, s.dbSum)
 		fmt.Fprintf(w, "%srequest_db_queries_total{%s} %d\n", p, l, s.queries)
 	}
+	fmt.Fprintf(w, "# TYPE %srequests_in_flight gauge\n", p)
+	fmt.Fprintf(w, "%srequests_in_flight %d\n", p, m.inFlight.Load())
 }
 
-// MetricsHandler serves the metrics. It is off (404) unless a token is configured, and
-// then needs "Authorization: Bearer <token>"; it carries no data, only route patterns and numbers.
+// MetricsHandler serves DefaultMetrics and the MetricSources. It is off (404) unless a token
+// is configured, and then needs "Authorization: Bearer <token>"; it carries no data, only route patterns and numbers.
 func MetricsHandler(token string) gin.HandlerFunc {
+	return serveMetrics(token, DefaultMetrics, true)
+}
+
+// Handler serves only this Metrics, with the same token rules as MetricsHandler.
+// MetricSources are not included.
+func (m *Metrics) Handler(token string) gin.HandlerFunc {
+	return serveMetrics(token, m, false)
+}
+
+func serveMetrics(token string, m *Metrics, withSources bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if token == "" || c.GetHeader("Authorization") != "Bearer "+token {
 			c.Status(http.StatusNotFound)
 			return
 		}
 		c.Header("Content-Type", "text/plain; version=0.0.4")
-		DefaultMetrics.Render(c.Writer)
-		for _, f := range MetricSources {
-			f(c.Writer)
+		m.Render(c.Writer)
+		if withSources {
+			for _, f := range MetricSources {
+				f(c.Writer)
+			}
 		}
 	}
 }
