@@ -182,6 +182,7 @@ only, up to 60 per request). This is a diagnostic; leave it off normally.
 as `MiddlewareWith(logx.MiddlewareOptions{})`:
 
 ```go
+shopMetrics := logx.NewMetrics("shop_")
 r.Use(logx.MiddlewareWith(logx.MiddlewareOptions{
 	// Successful requests to these route patterns write no request line.
 	Quiet: []string{"/ready", "/items/:id"},
@@ -218,7 +219,7 @@ r.GET("/metrics", logx.MetricsHandler(os.Getenv("METRICS_TOKEN")))
 - With an empty token the endpoint is off and answers 404.
 - Otherwise it needs `Authorization: Bearer <token>`. Without it, the answer is also 404.
 
-For every route pattern and method it serves:
+It serves these metrics, the first four for every route pattern and method:
 
 | Metric                     | Type      | Meaning                            |
 | -------------------------- | --------- | ---------------------------------- |
@@ -283,7 +284,7 @@ All fields are optional.
 | `LevelEnv`     | `"LOG_LEVEL"`  | Name of the variable that holds the level: `debug`, `info`, `warn`, `error`. |
 | `FormatEnv`    | `"LOG_FORMAT"` | Name of the variable that holds the format: `json`, `text`, `gcp`. |
 | `SQLEnv`       | `"LOG_SQL"`    | Name of the variable that, when `1`, lists each request's SQL statements on its line. |
-| `MetricPrefix` | `""`           | Put before every metric name. |
+| `MetricPrefix` | `""`           | Put before every metric name of `DefaultMetrics`. |
 | `Output`       | `os.Stdout`    | Where log lines are written. |
 
 ## What the request line contains
