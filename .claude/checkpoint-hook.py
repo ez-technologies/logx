@@ -152,6 +152,17 @@ def beat(sid):
                 report(sid, status(state, most))
 
 
+def start_timer(sid):
+    """Starts the timer unless one holds the lock. SessionStart does not fire for a hook added mid-session."""
+    with open(os.path.join(folder(), sid + ".beat"), "w") as only:
+        try:
+            fcntl.flock(only, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+    subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--beat", sid], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def main():
     event = json.load(sys.stdin)
     if os.environ.get("CLAUDE_CODE_REMOTE") != "true":
@@ -161,9 +172,9 @@ def main():
     if event.get("hook_event_name") == "SessionStart":
         with session(sid) as state:
             state["transcript"] = event.get("transcript_path")
-        subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--beat", sid], start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        start_timer(sid)
         return
+    start_timer(sid)
     with session(sid) as state:
         tool = event.get("tool_name") or ""
         state["last"] = "mcp" if tool.startswith("mcp__") else tool if re.fullmatch(r"[A-Za-z]{1,30}", tool) else "other"

@@ -165,6 +165,14 @@ class CheckpointHook(unittest.TestCase):
         self.assertIn("tokens_out=222", self.status())
         self.assertEqual(git(self.origin, "rev-list", "--count", "claude/status-abcd1234"), "2")
 
+    def test_a_hook_added_mid_session_starts_the_timer_at_the_first_call(self):
+        self.assertIsNone(self.call(every=100, beats=1))
+        for _ in range(100):
+            if git(self.origin, "branch", "--list", "claude/status-*"):
+                break
+            time.sleep(0.1)
+        self.assertIn("calls=1 ", self.status())
+
 
 if __name__ == "__main__":
     unittest.main()
