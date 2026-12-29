@@ -47,6 +47,22 @@ func TestParseTraceparent_OnlyTheSpecifiedFormIsAccepted(t *testing.T) {
 	}
 }
 
+// An unset variable split on commas gives [""], which must not match the "" route of
+// requests that no route matched.
+func TestMiddlewareWith_AnEmptyQuietEntryDoesNotHideUnmatchedRequests(t *testing.T) {
+	var out bytes.Buffer
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	setup(&out, "debug", "json", "")
+	gin.SetMode(gin.TestMode)
+
+	r := gin.New()
+	r.Use(MiddlewareWith(MiddlewareOptions{Quiet: strings.Split("", ","), Metrics: NewMetrics("")}))
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/nope", nil))
+
+	assert.Contains(t, out.String(), `"path":"/nope"`)
+}
+
 func TestMiddlewareWith_ChangingTheQuietSliceAfterwardHasNoEffect(t *testing.T) {
 	var out bytes.Buffer
 	prev := slog.Default()

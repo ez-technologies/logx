@@ -120,7 +120,11 @@ func MiddlewareWith(opts MiddlewareOptions) gin.HandlerFunc {
 	// Copied now, so that the caller changing its slice later has no effect and no race.
 	quiet := map[string]bool{"/healthz": true}
 	for _, route := range opts.Quiet {
-		quiet[route] = true
+		// "" is what c.FullPath() gives when no route matched. It is not a pattern, and
+		// keeping it (as from splitting an unset variable) would hide all those requests.
+		if route != "" {
+			quiet[route] = true
+		}
 	}
 	return func(c *gin.Context) {
 		start := time.Now()

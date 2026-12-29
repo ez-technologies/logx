@@ -192,10 +192,14 @@ r.Use(logx.MiddlewareWith(logx.MiddlewareOptions{
 	// The metrics to feed. Nil means logx.DefaultMetrics.
 	Metrics: shopMetrics,
 }))
+r.GET("/metrics", shopMetrics.Handler(os.Getenv("METRICS_TOKEN")))
 ```
 
+Here `shopMetrics` comes from `shopMetrics := logx.NewMetrics("shop_")`.
+
 - **`Quiet`** lists route patterns, as in `/orders/:id`, not paths. A quiet request with a
-  status below 400 writes no request line. `/healthz` is quiet whether or not it is listed.
+  status below 400 writes no request line. An empty string in the list is ignored, so requests that
+  match no route are never quiet. `/healthz` is quiet whether or not it is listed.
   Quiet requests are still counted in the metrics. A failure (400 and above) or a panic on a
   quiet route is logged, and so is a slow one. The lines the handler logs itself are not affected.
 - **`SlowRequest`** marks a request that takes at least this long. The request line then has
@@ -203,7 +207,8 @@ r.Use(logx.MiddlewareWith(logx.MiddlewareOptions{
   A slow request is always logged, even on a quiet route or on `/healthz`.
 - **`Traceparent`** turns on reading the `traceparent` header of the W3C Trace Context standard.
   When the header is valid, every line of the request gets `trace_id` and `parent_span_id`, the
-  handler's lines and the database lines too. A header that is not valid (for example two of them,
+  handler's lines and the database lines too. As with `request_id`, this covers lines written with
+  `logx.From(ctx)` and by `logx.Gorm` when it has the request's context, not plain `slog.Info` calls. A header that is not valid (for example two of them,
   upper-case hex, or all-zero ids) is ignored: the fields are left out and the request is served
   normally. Nothing about the invalid header is logged.
 - **`Metrics`** is the `*Metrics` that receives the route metrics. Nil means `DefaultMetrics`, so
@@ -218,7 +223,7 @@ r.GET("/metrics", logx.MetricsHandler(os.Getenv("METRICS_TOKEN")))
 - With an empty token the endpoint is off and answers 404.
 - Otherwise it needs `Authorization: Bearer <token>`. Without it, the answer is also 404.
 
-For every route pattern and method it serves:
+It serves these metrics:
 
 | Metric                     | Type      | Meaning                            |
 | -------------------------- | --------- | ---------------------------------- |
